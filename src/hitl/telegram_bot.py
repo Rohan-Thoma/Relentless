@@ -452,19 +452,37 @@ async def send_pending_digests(limit: int = 5):
 
     def _fetch_pending():
         with get_connection() as conn, conn.cursor() as cur:
-            cur.execute(
-                """
-                SELECT id, source_ats, company, title, location, apply_url,
-                       jev_fit_prob, jev_fit_prob_cal, jev_fit_tier, jev_scam_prob, jev_persona, cosine_sim
-                FROM jobs
-                WHERE triage_passed = TRUE
-                  AND human_action IS NULL
-                  AND notified_at IS NULL
-                ORDER BY COALESCE(jev_fit_prob_cal, jev_fit_prob) DESC
-                LIMIT %s;
-                """,
-                (limit,),
-            )
+            try:
+                cur.execute(
+                    """
+                    SELECT id, source_ats, company, title, location, apply_url,
+                           jev_fit_prob, jev_fit_prob_cal, jev_fit_tier, jev_scam_prob, jev_persona, cosine_sim
+                    FROM jobs
+                    WHERE triage_passed = TRUE
+                      AND human_action IS NULL
+                      AND notified_at IS NULL
+                      AND closed_at IS NULL
+                    ORDER BY COALESCE(jev_fit_prob_cal, jev_fit_prob) DESC
+                    LIMIT %s;
+                    """,
+                    (limit,),
+                )
+            except Exception:
+                if hasattr(conn, "rollback"):
+                    conn.rollback()
+                cur.execute(
+                    """
+                    SELECT id, source_ats, company, title, location, apply_url,
+                           jev_fit_prob, jev_fit_prob_cal, jev_fit_tier, jev_scam_prob, jev_persona, cosine_sim
+                    FROM jobs
+                    WHERE triage_passed = TRUE
+                      AND human_action IS NULL
+                      AND notified_at IS NULL
+                    ORDER BY COALESCE(jev_fit_prob_cal, jev_fit_prob) DESC
+                    LIMIT %s;
+                    """,
+                    (limit,),
+                )
             return [dict(r) for r in cur.fetchall()]
 
     try:

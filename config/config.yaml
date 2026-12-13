@@ -315,6 +315,12 @@ ats_targets:
   - CheckPointSoftwareTechnologies2
   - SmartRecruiters
   recruitee: []
+  workable: []
+  pinpoint: []
+  breezy: []
+  bamboohr: []
+  personio: []
+  rippling: []
 automation:
   preset: fast
   apply_mode: CONFIRM_SUBMIT
@@ -351,6 +357,8 @@ gmail_scanner:
   label: professional-job_alerts
   max_job_age_hours: 96
   poll_interval_minutes: 20
+  track_recruiter_replies: true
+  reply_lookback_days: 7
   sender_keywords:
   - linkedin
   - naukri
@@ -366,11 +374,13 @@ ingestion:
   enable_ats: true
   enable_workday: false
   enable_remote_feeds: true
+  enable_board_harvester: false
   max_job_age_days: 7
   triage_concurrency: 3
   jobboards_interval_minutes: 60
   gmail_interval_minutes: 20
   ats_interval_minutes: 240
   workday_interval_minutes: 720
+  harvester_interval_hours: 168
   prioritize_scraping: true
   scrape_only: false

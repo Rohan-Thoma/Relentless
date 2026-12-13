@@ -8,6 +8,7 @@ from src.db import init_db
 from src.hitl.telegram_bot import listen_for_button_clicks, send_pending_digests
 from src.ingestors.ats_poller import poll_all_ats, poll_all_scraping
 from src.ingestors.gmail_ingestor import poll_gmail_alerts
+from src.ingestors.gmail_replies import poll_recruiter_replies
 from src.ingestors.jobboards_poller import poll_jobboards
 from src.knowledge.distiller import run_distill
 from src.knowledge.store import hydrate
@@ -93,7 +94,11 @@ def _resolve_active_producers(
     enable_workday = (
         enable_ats and bool(ingest_cfg.enable_workday)
     )
-    enable_remote_feeds = (not do_scrape_only) and bool(ingest_cfg.enable_remote_feeds)
+    enable_remote_feeds = (
+        (not do_scrape_only)
+        and bool(ingest_cfg.enable_remote_feeds)
+        and (src_filter is None or bool(src_filter & {"ats", "remote_feeds", "himalayas"}))
+    )
 
     return {
         "jobboards": enable_jobboards,
@@ -141,15 +146,29 @@ async def scheduled_pipeline_worker(
                 )
                 scrape_new = await poll_all_scraping(sources=scrape_sources)
                 print(f"⚡ [Pipeline Phase 1] Scraped {scrape_new} matching jobs.", flush=True)
+                if active["gmail"]:
+                    try:
+                        replies_updated = await poll_recruiter_replies()
+                        if replies_updated > 0:
+                            print(
+                                f"📬 [Recruiter Inbox] Auto-updated {replies_updated} applied job outcome(s).",
+                                flush=True,
+                            )
+                    except Exception as e:
+                        logger.warning("Recruiter reply scan error: %s", e)
 
-            # Phase 2: Smart Self-Pruning ATS Crawling
+            # Phase 2: Direct Multi-ATS Board Crawling (12 native ATS connectors + remote feeds)
             if active["ats"]:
                 print(
-                    "\n🐢 [Pipeline Phase 2: Direct ATS Boards] Scanning Greenhouse, Lever, Ashby, SmartRecruiters...",
+                    "\n🐢 [Pipeline Phase 2: Direct ATS Boards] Scanning Greenhouse, Lever, Ashby, SmartRecruiters, Workable, Pinpoint, Breezy, BambooHR, Personio, Rippling...",
                     flush=True,
                 )
                 ats_new = await poll_all_ats()
-                print(f"🐢 [Pipeline Phase 2] Discovered {ats_new} jobs from ATS boards.", flush=True)
+                print(f"🐢 [Pipeline Phase 2] Discovered {ats_new} jobs from direct ATS boards & feeds.", flush=True)
+            elif active["remote_feeds"]:
+                rem_plats = ["remotive", "arbeitnow", "himalayas"]
+                ats_new = await poll_all_ats(platforms=rem_plats)
+                print(f"🌐 [Pipeline Phase 2] Discovered {ats_new} jobs from remote feeds ({', '.join(rem_plats)}).", flush=True)
             else:
                 print("⏩ [Pipeline Phase 2] ATS Polling skipped (disabled in config or flags).", flush=True)
 
@@ -183,6 +202,10 @@ async def _gmail_producer_loop(interval_minutes: int):
         try:
             TASK_REGISTRY.set_system_task("Gmail Scanner")
             await poll_gmail_alerts()
+            try:
+                await poll_recruiter_replies()
+            except Exception as rep_err:
+                logger.warning("Gmail recruiter reply scan error: %s", rep_err)
         except asyncio.CancelledError:
             break
         except Exception as e:
@@ -221,6 +244,26 @@ async def _ats_producer_loop(interval_minutes: int, platforms: list[str] | None 
             logger.error("%s error: %s", task_label, e)
         finally:
             TASK_REGISTRY.clear_system_task(task_label)
+        await asyncio.sleep(interval_sec)
+
+
+async def _board_harvester_loop(interval_hours: int):
+    from src.ingestors.board_harvester import harvest_ats_boards
+
+    interval_sec = max(3600.0, float(interval_hours) * 3600.0)
+    while True:
+        await _wait_until_profile_configured("Board Harvester")
+        try:
+            TASK_REGISTRY.set_system_task("Board Harvester")
+            rep = await harvest_ats_boards()
+            if rep.get("added", 0) > 0:
+                logger.info("Board Harvester added %d newly verified direct ATS boards: %s", rep["added"], rep["by_platform"])
+        except asyncio.CancelledError:
+            break
+        except Exception as e:
+            logger.error("Board Harvester error: %s", e)
+        finally:
+            TASK_REGISTRY.clear_system_task("Board Harvester")
         await asyncio.sleep(interval_sec)
 
 
@@ -308,9 +351,21 @@ async def main(
             coros.append(_jobboards_producer_loop(jb_interval))
 
         if active["ats"]:
-            fast_plats = ["greenhouse", "lever", "ashby", "smartrecruiters", "recruitee"]
+            fast_plats = [
+                "greenhouse",
+                "lever",
+                "ashby",
+                "smartrecruiters",
+                "recruitee",
+                "workable",
+                "pinpoint",
+                "breezy",
+                "bamboohr",
+                "personio",
+                "rippling",
+            ]
             if active["remote_feeds"]:
-                fast_plats.extend(["remotive", "arbeitnow"])
+                fast_plats.extend(["remotive", "arbeitnow", "himalayas"])
             coros.append(
                 _ats_producer_loop(
                     ingest_cfg.ats_interval_minutes,
@@ -322,10 +377,13 @@ async def main(
             coros.append(
                 _ats_producer_loop(
                     ingest_cfg.ats_interval_minutes,
-                    platforms=["remotive", "arbeitnow"],
+                    platforms=["remotive", "arbeitnow", "himalayas"],
                     task_label="Remote Feeds",
                 )
             )
+
+        if ingest_cfg.enable_board_harvester:
+            coros.append(_board_harvester_loop(ingest_cfg.harvester_interval_hours))
 
         if active["workday"]:
             coros.append(

@@ -284,6 +284,113 @@ def _generate_motive_statement(job: dict, profile: dict) -> str:
     )
 
 
+# Multilingual sensitive, government-ID, and residency field guards
+# (strict deterministic policy gates that never reach the LLM)
+SENSITIVE_FIELD_TERMS: tuple[str, ...] = (
+    "salary", "compensation", "ctc", "sponsor", "visa", "authoriz", "right to work",
+    "gender", "race", "ethnic", "veteran", "disab", "demographic", "sexual orientation",
+    "religi", "national origin", "date of birth", "genetic",
+    # Multilingual stems (ES / PT / FR / DE / RU)
+    "salar", "salaire", "remunera", "rémunéra", "gehalt", "зарплат", "оклад", "pretensão",
+    "patrocín", "autoriza", "autoris", "permiso de trabajo", "arbeitserlaubnis",
+    "разрешение на работу",
+    "gênero", "género", "geschlecht", "raça", "raza", "etni", "раса", "национальност",
+    "deficiên", "discapacidad", "behinderung", "handicap", "инвалид",
+    "diversi", "orientação sexual", "orientación sexual",
+    "nascimento", "nacimiento", "geburts", "naissance", "рождени",
+    "nacionalid", "nationalit", "genétic", "genetisch",
+)
+
+IDENTITY_DOCUMENT_TERMS: tuple[str, ...] = (
+    "social security", "seguridad social", "segurança social", "national insurance",
+    "passport", "passaporte", "pasaporte", "паспорт",
+    "tax id", "taxpayer", "tax number", "steuer", "identification number", "id number",
+    "número de identifica", "documento de identidad", "carteira de identidade", "cédula",
+    "personalausweis", "identity card", "id card", "carte d'identité",
+    "driver's licen", "drivers licen", "driving licen", "carteira de motorista",
+    "bank account", "conta banc", "cuenta banc", "routing number",
+    "social insurance", "identidad de extranjero", "employer identification",
+    "pan card", "pan number",
+)
+
+# Short document acronyms matched strictly as WHOLE words (so 'rg' never matches 'organization')
+IDENTITY_DOCUMENT_TOKENS: frozenset[str] = frozenset({
+    "cpf", "cnpj", "rg", "cnh", "pis", "ssn", "nino", "nif", "dni", "nss",
+    "curp", "rfc", "pesel", "aadhaar", "itin", "iban", "bsn", "инн", "снилс",
+})
+
+RESIDENCY_GEOGRAPHY_TERMS: tuple[str, ...] = (
+    "state of residence", "country of residence", "residency",
+    "currently reside", "currently located", "where are you based",
+    "must be based in", "must reside", "must be located",
+)
+
+
+def _field_meta_text(item: dict[str, Any]) -> str:
+    return " ".join([
+        str(item.get("label") or ""),
+        str(item.get("name") or ""),
+        str(item.get("id") or ""),
+        str(item.get("placeholder") or ""),
+    ]).strip()
+
+
+def classify_guarded_field(field_or_label: dict[str, Any] | str) -> tuple[str | None, str | None]:
+    """Classifies whether a form field must NEVER be LLM-drafted.
+
+    Returns (category, reason) where category is one of:
+      - 'identity': government/tax/bank document ID (NEVER auto-drafted or guessed)
+      - 'residency': state/country of residence / physical base (requires explicit verified fact)
+      - 'sensitive': multilingual compensation, visa/work-auth, or EEO/demographic question
+      - None: ordinary non-guarded field
+    """
+    text = _field_meta_text(field_or_label) if isinstance(field_or_label, dict) else str(field_or_label or "")
+    low = text.lower()
+    if not low:
+        return None, None
+
+    for term in IDENTITY_DOCUMENT_TERMS:
+        if term in low:
+            return "identity", f"government/identity document field ({term})"
+
+    words = {w for w in re.findall(r"[^\W_]+", low, flags=re.UNICODE) if w}
+    matched_id_tok = sorted(words & IDENTITY_DOCUMENT_TOKENS)
+    if matched_id_tok:
+        return "identity", f"identity/tax identifier ({matched_id_tok[0].upper()})"
+
+    for term in RESIDENCY_GEOGRAPHY_TERMS:
+        if term in low:
+            return "residency", f"residency/physical location question ({term})"
+
+    for term in SENSITIVE_FIELD_TERMS:
+        if term in low:
+            return "sensitive", f"sensitive policy/compensation/EEO/auth question ({term})"
+
+    return None, None
+
+
+def find_parked_guarded_fields(fields_schema: list[dict[str, Any]], plan: dict[str, Any]) -> list[dict[str, str]]:
+    """Returns required guarded (identity/residency/sensitive) fields that have no verified answer in plan."""
+    parked: list[dict[str, str]] = []
+    for item in fields_schema or []:
+        if not item.get("required"):
+            continue
+        fid = str(item.get("field_id") or "")
+        cat, reason = classify_guarded_field(item)
+        if cat is None:
+            continue
+        val = plan.get(fid)
+        if val is None or str(val).strip() == "":
+            label = str(item.get("label") or item.get("name") or item.get("id") or fid).strip()
+            parked.append({
+                "field_id": fid,
+                "label": label,
+                "category": cat,
+                "reason": reason or cat,
+            })
+    return parked
+
+
 def _heuristic_plan_fill(fields_schema: list[dict], job: dict, profile: dict) -> dict:
     app_defaults = profile.get("application_defaults") or {}
     name_str = profile.get("name") or app_defaults.get("full_name") or ""
@@ -306,17 +413,33 @@ def _heuristic_plan_fill(fields_schema: list[dict], job: dict, profile: dict) ->
         itype = item.get("type", "")
         options = item.get("options") or []
         group_name = item.get("group_name") or ""
+        guard_cat, _guard_reason = classify_guarded_field(item)
+
+        # NEVER auto-fill government/tax/passport/bank ID fields
+        if guard_cat == "identity":
+            continue
 
         val = None
         if itype in ("checkbox", "radio"):
             # Required legal / privacy / AI acknowledgement / GDPR consent checkboxes
-            if any(tok in key for tok in ("acknowledge", "consent", "privacy", "confirm i have read", "agree")):
+            # (never auto-tick marketing/talent-pool/EEO consent blindly)
+            if (
+                guard_cat is None
+                and any(tok in key for tok in ("acknowledge", "consent", "privacy", "confirm i have read", "agree"))
+                and not any(ex in key for ex in ("marketing", "newsletter", "sms", "future openings", "talent pool"))
+            ):
                 val = "true"
             elif "how did you hear" in key or "hear about" in key:
                 if group_name not in chosen_groups and any(tok in key for tok in ("linkedin", "careers website", "job board")):
                     val = "true"
                     if group_name:
                         chosen_groups.add(group_name)
+        elif guard_cat == "residency":
+            # Residency questions ONLY fill from explicit verified residency keys (never free-text guess!)
+            if "state" in key:
+                val = app_defaults.get("state_of_residence")
+            elif "country" in key:
+                val = app_defaults.get("country_of_residence")
         elif itype == "email" or "email" in key:
             val = profile.get("email") or app_defaults.get("email")
         elif itype == "tel" or ("phone" in key and "country" not in key) or "mobile" in key:
@@ -342,15 +465,15 @@ def _heuristic_plan_fill(fields_schema: list[dict], job: dict, profile: dict) ->
         elif ("expected" in key or "desired" in key) and ("ctc" in key or "salary" in key or "compensation" in key):
             val = app_defaults.get("expected_ctc_lpa")
         elif "source of your right to work" in key or "right to work" in key:
-            val = "Citizen"
+            val = app_defaults.get("right_to_work")
         elif "auth" in key or "legally" in key or "eligib" in key:
-            val = app_defaults.get("authorized_to_work_in_india") or "Yes"
+            val = app_defaults.get("authorized_to_work_in_india")
         elif "sponsorship" in key or "visa" in key:
-            val = app_defaults.get("requires_visa_sponsorship") or "No"
+            val = app_defaults.get("requires_visa_sponsorship")
         elif "relocat" in key:
-            val = app_defaults.get("willing_to_relocate") or "Yes"
+            val = app_defaults.get("willing_to_relocate")
         elif "country" in key:
-            val = app_defaults.get("country") or "India"
+            val = app_defaults.get("country")
         elif "city" in key or "location" in key:
             val = app_defaults.get("current_city") or profile.get("location")
         elif "company" in key or "organization" in key or "employer" in key:
@@ -365,15 +488,15 @@ def _heuristic_plan_fill(fields_schema: list[dict], job: dict, profile: dict) ->
             edu = profile.get("education") or []
             val = app_defaults.get("highest_education") or (edu[0].get("degree") if edu else "")
         elif "gender" in key:
-            val = app_defaults.get("gender") or "Decline to self-identify"
+            val = app_defaults.get("gender")
         elif "veteran" in key:
-            val = app_defaults.get("veteran_status") or "I am not a protected veteran"
+            val = app_defaults.get("veteran_status")
         elif "disability" in key:
-            val = app_defaults.get("disability_status") or "No, I do not have a disability"
-        elif tag == "textarea":
+            val = app_defaults.get("disability_status")
+        elif tag == "textarea" and guard_cat is None:
             val = _generate_motive_statement(job, profile)
 
-        if val is not None:
+        if val is not None and str(val).strip() != "":
             if tag == "select" and options:
                 matched_opt = None
                 for opt in options:
@@ -383,7 +506,11 @@ def _heuristic_plan_fill(fields_schema: list[dict], job: dict, profile: dict) ->
                     if str(val).lower() in opt["text"].lower():
                         matched_opt = opt["value"] or opt["text"]
                         break
-                plan[fid] = matched_opt or (options[1]["value"] if len(options) > 1 else str(val))
+                if matched_opt is not None:
+                    plan[fid] = matched_opt
+                elif guard_cat is None:
+                    # Only non-guarded selects may use a fallback; guarded selects MUST park if unmatched!
+                    plan[fid] = options[1]["value"] if len(options) > 1 else str(val)
             else:
                 plan[fid] = str(val)
 
@@ -391,11 +518,22 @@ def _heuristic_plan_fill(fields_schema: list[dict], job: dict, profile: dict) ->
 
 
 async def plan_form_fill_with_llm(fields_schema: list[dict], job: dict, profile: dict) -> dict:
-    """Uses configured cfg.models.browser_agent (default openai/gpt-4o) to map form fields + essays."""
+    """Uses configured cfg.models.browser_agent (default openai/gpt-4o) to map NON-GUARDED form fields + essays.
+
+    Hard safety gate: Identity, residency, and sensitive policy fields are NEVER sent to the LLM
+    and any LLM output targeting a guarded field_id is stripped deterministically.
+    """
     resolved_prof = resolve_candidate_profile(profile)
     heuristic_plan = _heuristic_plan_fill(fields_schema, job, resolved_prof)
 
-    if not fields_schema or os.getenv("PYTEST_CURRENT_TEST"):
+    guarded_ids = {
+        str(f.get("field_id") or "")
+        for f in (fields_schema or [])
+        if classify_guarded_field(f)[0] is not None
+    }
+    llm_eligible_schema = [f for f in (fields_schema or []) if str(f.get("field_id") or "") not in guarded_ids]
+
+    if not llm_eligible_schema or os.getenv("PYTEST_CURRENT_TEST"):
         return heuristic_plan
 
     try:
@@ -431,7 +569,7 @@ async def plan_form_fill_with_llm(fields_schema: list[dict], job: dict, profile:
             "apply_url": job.get("apply_url"),
         },
         "candidate_profile": clean_profile,
-        "form_fields": fields_schema,
+        "form_fields": llm_eligible_schema,
     }
 
     try:
@@ -450,8 +588,8 @@ async def plan_form_fill_with_llm(fields_schema: list[dict], job: dict, profile:
                                 "Given verified candidate profile data, JD context, and extracted application form fields, "
                                 "return a JSON mapping from field_id to the exact string value to fill or select option value. "
                                 "Rules:\n"
-                                "1. NEVER fabricate credentials.\n"
-                                "2. For type='combobox' fields (React Select / Greenhouse / Ashby dropdowns & city autocompletes), return a clean concise search term (e.g., 'India', 'Hyderabad', 'Yes', 'Citizen', 'Decline to self-identify').\n"
+                                "1. NEVER fabricate credentials, tax IDs, government numbers, salary figures, or residency states.\n"
+                                "2. For type='combobox' fields (React Select / Greenhouse / Ashby dropdowns & city autocompletes), return a clean concise search term (e.g., 'India', 'Hyderabad', 'Yes').\n"
                                 "3. For checkbox groups sharing the same group_name (like 'How did you hear about us?'), set ONLY ONE best option to 'true' and omit the rest.\n"
                                 "4. For required privacy/data/AI policy acknowledgement checkboxes, set 'true'.\n"
                                 "5. For motivation/essay textareas, write a grounded 2-3 sentence answer referencing the company and candidate's real projects.\n"
@@ -468,7 +606,9 @@ async def plan_form_fill_with_llm(fields_schema: list[dict], job: dict, profile:
                 parsed = json.loads(resp.json()["choices"][0]["message"]["content"])
                 if isinstance(parsed, dict):
                     merged = dict(heuristic_plan)
-                    merged.update(parsed)
+                    for k, v in parsed.items():
+                        if str(k) not in guarded_ids:
+                            merged[k] = v
                     return merged
     except Exception as e:
         logger.warning("LLM form planning failed, falling back to heuristics: %s", e)
@@ -647,12 +787,17 @@ async def _fill_combobox(page, target, el, raw_val: str) -> str | None:
         return None
 
 
-async def smart_fill_form(page, job: dict, profile: dict) -> dict:
-    """Executes DOM-scoped smart form fill with React-Select combobox support (never touches nav/search bars)."""
+async def smart_fill_form_with_report(
+    page,
+    job: dict,
+    profile: dict,
+) -> tuple[dict[str, str], list[dict[str, str]]]:
+    """Executes DOM-scoped smart form fill and returns (fields_filled, parked_guarded_required_fields)."""
     resolved_prof = resolve_candidate_profile(profile)
     target = await dismiss_popups_and_open_form(page)
     schema = await extract_form_schema(target)
     plan = await plan_form_fill_with_llm(schema, job, resolved_prof)
+    parked = find_parked_guarded_fields(schema, plan)
 
     fields_filled: dict[str, str] = {}
 
@@ -717,4 +862,10 @@ async def smart_fill_form(page, job: dict, profile: dict) -> dict:
         except Exception as e:
             logger.warning("Error uploading resume: %s", e)
 
+    return fields_filled, parked
+
+
+async def smart_fill_form(page, job: dict, profile: dict) -> dict:
+    """Executes DOM-scoped smart form fill with React-Select combobox support (never touches nav/search bars)."""
+    fields_filled, _parked = await smart_fill_form_with_report(page, job, profile)
     return fields_filled

@@ -159,6 +159,7 @@ class WorkdayTarget(BaseModel):
     tenant: str
     wd_instance: str
     site: str
+    shared_site_host: bool = False  # True for wd*.myworkdaysite.com/recruiting/<tenant>/<site>
 
 
 class ATSTargets(BaseModel):
@@ -169,6 +170,12 @@ class ATSTargets(BaseModel):
     workday_cxs: list[WorkdayTarget] = Field(default_factory=list)
     smartrecruiters: list[str] = Field(default_factory=list)
     recruitee: list[str] = Field(default_factory=list)
+    workable: list[str] = Field(default_factory=list)
+    pinpoint: list[str] = Field(default_factory=list)
+    breezy: list[str] = Field(default_factory=list)
+    bamboohr: list[str] = Field(default_factory=list)
+    personio: list[str] = Field(default_factory=list)
+    rippling: list[str] = Field(default_factory=list)
 
 
 class AutomationConfig(BaseModel):
@@ -234,6 +241,8 @@ class GmailScannerConfig(BaseModel):
     label: str = "professional-job_alerts"
     max_job_age_hours: int = 96
     poll_interval_minutes: int = 20
+    track_recruiter_replies: bool = True
+    reply_lookback_days: int = 7
     sender_keywords: list[str] = Field(
         default_factory=lambda: [
             "linkedin",
@@ -248,6 +257,23 @@ class GmailScannerConfig(BaseModel):
     )
 
 
+class BoardHarvesterConfig(BaseModel):
+    """Configuration for Relentless's native direct-ATS board discovery & live validation."""
+
+    model_config = ConfigDict(extra="ignore")
+    seed_urls: list[str] = Field(
+        default_factory=lambda: [
+            "https://raw.githubusercontent.com/SimplifyJobs/New-Grad-Positions/dev/.github/scripts/listings.json",
+            "https://raw.githubusercontent.com/crypto-jobs-fyi/crawler/HEAD/ai_companies.json",
+            "https://raw.githubusercontent.com/crypto-jobs-fyi/crawler/HEAD/tech_companies.json",
+            "https://raw.githubusercontent.com/crypto-jobs-fyi/crawler/HEAD/fin_companies.json",
+        ]
+    )
+    max_candidates_per_run: int = 120
+    probe_concurrency: int = 10
+    min_open_jobs: int = 1
+
+
 class IngestionConfig(BaseModel):
     model_config = ConfigDict(extra="ignore")
     enable_jobboards: bool = True
@@ -255,12 +281,14 @@ class IngestionConfig(BaseModel):
     enable_ats: bool = True
     enable_workday: bool = False
     enable_remote_feeds: bool = True
+    enable_board_harvester: bool = False
     max_job_age_days: int = 7
     triage_concurrency: int = 3
     jobboards_interval_minutes: int = 60
     gmail_interval_minutes: int = 20
     ats_interval_minutes: int = 240
     workday_interval_minutes: int = 720
+    harvester_interval_hours: int = 168
     # Deprecated compatibility shims (kept so legacy callers/tests never crash)
     prioritize_scraping: bool = True
     scrape_only: bool = False
@@ -278,6 +306,7 @@ class AppConfig(BaseModel):
     automation: AutomationConfig = Field(default_factory=AutomationConfig)
     jobboards: JobboardsConfig = Field(default_factory=JobboardsConfig)
     gmail_scanner: GmailScannerConfig = Field(default_factory=GmailScannerConfig)
+    board_harvester: BoardHarvesterConfig = Field(default_factory=BoardHarvesterConfig)
     ingestion: IngestionConfig = Field(default_factory=IngestionConfig)
 
     def effective_location_policy(self) -> LocationPolicy:

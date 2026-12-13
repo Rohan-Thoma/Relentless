@@ -21,6 +21,7 @@ from src.config import load_config
 from src.db import get_connection
 from src.embeddings import semantic_search_concepts
 from src.httpx_utils import post_with_retry
+from src.ingestors.ghost_detector import evaluate_job_ghost_signal
 from src.jd_parse import parse_jd
 from src.knowledge.store import get_store
 from src.model_catalog import resolve_triage_endpoint
@@ -142,6 +143,8 @@ async def evaluate_with_jev(
     if learned_context is None:
         learned_context = await retrieve_relevant_okf_context(job, client=client)
 
+    ghost_eval = await asyncio.to_thread(evaluate_job_ghost_signal, job)
+
     payload = {
         "model": model_id,
         "state": {
@@ -151,6 +154,9 @@ async def evaluate_with_jev(
                 "title": job["title"],
                 "location": job["location"],
                 "work_mode": job.get("work_mode") or "unknown",
+                "posting_reality": ghost_eval["reality"],
+                "ghost_signal": ghost_eval["level"],
+                "ghost_criteria": ghost_eval["criteria"],
                 "description": _build_jd_description(job, profile),
             },
             "learned_context": learned_context,
@@ -224,6 +230,8 @@ async def evaluate_with_jev(
         "jev_fit_tier": fit_tier,
         "jev_fit_prob": round(min(1.0, max(0.0, fit_prob)), 4),
         "jev_persona": persona,
+        "ghost_signal": ghost_eval["level"] if ghost_eval["level"] != "none" else None,
+        "posting_reality": ghost_eval["reality"],
     }
 
 
@@ -270,10 +278,18 @@ def compute_calibrated_rank_score(cal_model, raw_fit: float) -> float:
 async def run_triage(batch_limit: int = 100):
     def _fetch_unscored():
         with get_connection() as conn, conn.cursor() as cur:
-            cur.execute(
-                "SELECT * FROM jobs WHERE triage_passed IS NULL LIMIT %s;",
-                (batch_limit,),
-            )
+            try:
+                cur.execute(
+                    "SELECT * FROM jobs WHERE triage_passed IS NULL AND closed_at IS NULL LIMIT %s;",
+                    (batch_limit,),
+                )
+            except Exception:
+                if hasattr(conn, "rollback"):
+                    conn.rollback()
+                cur.execute(
+                    "SELECT * FROM jobs WHERE triage_passed IS NULL LIMIT %s;",
+                    (batch_limit,),
+                )
             return cur.fetchall()
 
     unscored_jobs = await asyncio.to_thread(_fetch_unscored)

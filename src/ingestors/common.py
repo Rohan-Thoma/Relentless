@@ -2,9 +2,12 @@ from __future__ import annotations
 
 from collections.abc import Callable
 import logging
+import os
 import re
+from typing import Any
 
 from bs4 import BeautifulSoup
+from psycopg.types.json import Jsonb
 
 from src.config import AppConfig, load_config
 from src.db import get_connection, make_dedup_hash
@@ -139,6 +142,124 @@ def job_exists(conn, dedup_hash: str) -> bool:
         return cur.fetchone() is not None
 
 
+def touch_existing_external_job(conn, source_ats: str, external_job_id: str) -> bool:
+    """Checks if (source_ats, external_job_id) already exists; if so, refreshes last_seen_at & reopens it.
+
+    Enables FetchNew incremental hydration (skipping expensive detail HTTP calls for seen jobs).
+    """
+    if not source_ats or not external_job_id:
+        return False
+
+    def _run(c) -> bool:
+        with c.cursor() as cur:
+            try:
+                cur.execute(
+                    """
+                    UPDATE jobs
+                    SET last_seen_at = NOW(),
+                        closed_at = NULL,
+                        closed_reason = NULL
+                    WHERE source_ats = %s AND external_job_id = %s
+                    RETURNING id;
+                    """,
+                    (source_ats, external_job_id),
+                )
+                hit = cur.fetchone() is not None
+                if hit:
+                    c.commit()
+                return hit
+            except Exception:
+                if hasattr(c, "rollback"):
+                    c.rollback()
+                cur.execute(
+                    "SELECT 1 FROM jobs WHERE source_ats = %s AND external_job_id = %s;",
+                    (source_ats, external_job_id),
+                )
+                return cur.fetchone() is not None
+
+    if conn is not None:
+        try:
+            return _run(conn)
+        except Exception:
+            return False
+
+    if os.getenv("PYTEST_CURRENT_TEST") and not os.getenv("RELENTLESS_TEST_LIVE_DB"):
+        return False
+
+    try:
+        with get_connection() as c:
+            return _run(c)
+    except Exception:
+        return False
+
+
+def mark_unseen_board_jobs_closed(
+    conn,
+    source_ats: str,
+    company: str,
+    seen_external_ids: list[str],
+    unseen_grace_hours: int = 48,
+) -> int:
+    """Refreshes liveness for seen jobs on a complete board crawl and soft-closes unseen jobs past grace period.
+
+    Safety invariant: NEVER closes anything when seen_external_ids is empty (protects against failed/empty crawls).
+    Never hard-deletes rows so application/outcome history stays intact.
+    """
+    clean_ids = [str(x).strip() for x in (seen_external_ids or []) if str(x).strip()]
+    if not source_ats or not company or not clean_ids:
+        return 0
+
+    def _run(c) -> int:
+        with c.cursor() as cur:
+            try:
+                cur.execute(
+                    """
+                    UPDATE jobs
+                    SET last_seen_at = NOW(),
+                        closed_at = NULL,
+                        closed_reason = NULL
+                    WHERE source_ats = %s
+                      AND LOWER(company) = LOWER(%s)
+                      AND external_job_id = ANY(%s);
+                    """,
+                    (source_ats, company, clean_ids),
+                )
+                cur.execute(
+                    """
+                    UPDATE jobs
+                    SET closed_at = NOW(),
+                        closed_reason = 'ats_removed'
+                    WHERE source_ats = %s
+                      AND LOWER(company) = LOWER(%s)
+                      AND external_job_id IS NOT NULL
+                      AND external_job_id <> ALL(%s)
+                      AND closed_at IS NULL
+                      AND COALESCE(last_seen_at, discovered_at) < NOW() - (%s || ' hours')::interval;
+                    """,
+                    (source_ats, company, clean_ids, int(unseen_grace_hours)),
+                )
+                closed_count = max(0, int(cur.rowcount or 0))
+                c.commit()
+                return closed_count
+            except Exception as e:
+                if hasattr(c, "rollback"):
+                    c.rollback()
+                logger.debug("Soft-close skipped for %s/%s: %s", source_ats, company, e)
+                return 0
+
+    if conn is not None:
+        return _run(conn)
+
+    if os.getenv("PYTEST_CURRENT_TEST") and not os.getenv("RELENTLESS_TEST_LIVE_DB"):
+        return 0
+
+    try:
+        with get_connection() as c:
+            return _run(c)
+    except Exception:
+        return 0
+
+
 def insert_job(
     conn,
     source_ats: str,
@@ -151,6 +272,8 @@ def insert_job(
     work_mode: str | None = None,
     external_job_id: str | None = None,
     hiring_contact_email: str | None = None,
+    ghost_signal: str | None = None,
+    source_metadata: dict[str, Any] | None = None,
 ) -> bool:
     dedup_hash = make_dedup_hash(company, title, location)
 
@@ -183,6 +306,8 @@ def insert_job(
                     work_mode=work_mode,
                     external_job_id=external_job_id,
                     hiring_contact_email=hiring_contact_email,
+                    ghost_signal=ghost_signal,
+                    source_metadata=source_metadata,
                 )
         except Exception as e:
             logger.warning("Could not insert job: %s", e)
@@ -192,7 +317,7 @@ def insert_job(
         return False
     canonical = normalize_title(title)
     with conn.cursor() as cur:
-        # Tier 1 external_job_id dedupe check if provided
+        # Tier 1 external_job_id dedupe check if provided (also refreshes last_seen_at if already stored)
         if external_job_id:
             try:
                 cur.execute(
@@ -205,32 +330,95 @@ def insert_job(
                 if hasattr(conn, "rollback"):
                     conn.rollback()
 
-        cur.execute(
-            """
-            INSERT INTO jobs (
-                dedup_hash, source_ats, company, title, location, apply_url, jd_text,
-                canonical_title, original_source_url, work_mode, external_job_id, hiring_contact_email
+        row = None
+        if ghost_signal is not None or source_metadata is not None:
+            try:
+                cur.execute(
+                    """
+                    INSERT INTO jobs (
+                        dedup_hash, source_ats, company, title, location, apply_url, jd_text,
+                        canonical_title, original_source_url, work_mode, external_job_id,
+                        hiring_contact_email, ghost_signal, source_metadata, last_seen_at
+                    )
+                    VALUES (%s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, NOW())
+                    ON CONFLICT (dedup_hash) DO NOTHING
+                    RETURNING id;
+                    """,
+                    (
+                        dedup_hash,
+                        source_ats,
+                        company,
+                        title,
+                        location,
+                        apply_url,
+                        jd_text,
+                        canonical,
+                        original_source_url,
+                        work_mode,
+                        external_job_id,
+                        hiring_contact_email,
+                        ghost_signal,
+                        Jsonb(source_metadata) if source_metadata is not None else None,
+                    ),
+                )
+                row = cur.fetchone()
+            except Exception:
+                if hasattr(conn, "rollback"):
+                    conn.rollback()
+                row = None
+                cur.execute(
+                    """
+                    INSERT INTO jobs (
+                        dedup_hash, source_ats, company, title, location, apply_url, jd_text,
+                        canonical_title, original_source_url, work_mode, external_job_id, hiring_contact_email
+                    )
+                    VALUES (%s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s)
+                    ON CONFLICT (dedup_hash) DO NOTHING
+                    RETURNING id;
+                    """,
+                    (
+                        dedup_hash,
+                        source_ats,
+                        company,
+                        title,
+                        location,
+                        apply_url,
+                        jd_text,
+                        canonical,
+                        original_source_url,
+                        work_mode,
+                        external_job_id,
+                        hiring_contact_email,
+                    ),
+                )
+                row = cur.fetchone()
+        else:
+            cur.execute(
+                """
+                INSERT INTO jobs (
+                    dedup_hash, source_ats, company, title, location, apply_url, jd_text,
+                    canonical_title, original_source_url, work_mode, external_job_id, hiring_contact_email
+                )
+                VALUES (%s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s)
+                ON CONFLICT (dedup_hash) DO NOTHING
+                RETURNING id;
+                """,
+                (
+                    dedup_hash,
+                    source_ats,
+                    company,
+                    title,
+                    location,
+                    apply_url,
+                    jd_text,
+                    canonical,
+                    original_source_url,
+                    work_mode,
+                    external_job_id,
+                    hiring_contact_email,
+                ),
             )
-            VALUES (%s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s)
-            ON CONFLICT (dedup_hash) DO NOTHING
-            RETURNING id;
-            """,
-            (
-                dedup_hash,
-                source_ats,
-                company,
-                title,
-                location,
-                apply_url,
-                jd_text,
-                canonical,
-                original_source_url,
-                work_mode,
-                external_job_id,
-                hiring_contact_email,
-            ),
-        )
-        row = cur.fetchone()
+            row = cur.fetchone()
         inserted_id = row["id"] if isinstance(row, dict) else (row[0] if row else None)
 
     conn.commit()

@@ -20,11 +20,17 @@ DIRECT_ATS_DOMAINS = (
     "lever.co",
     "ashbyhq.com",
     "myworkdayjobs.com",
+    "myworkdaysite.com",
     "smartrecruiters.com",
     "recruitee.com",
     "bamboohr.com",
     "icims.com",
     "workable.com",
+    "pinpointhq.com",
+    "breezy.hr",
+    "jobs.personio.com",
+    "jobs.personio.de",
+    "ats.rippling.com",
 )
 
 IGNORED_EMAIL_DOMAINS = {
@@ -68,7 +74,7 @@ def extract_ats_board_from_url(url: str) -> dict | None:
     if not url:
         return None
 
-    # 1. Workday
+    # 1a. Workday per-tenant host (*.wd*.myworkdayjobs.com)
     wd_match = re.search(
         r"https?://([a-zA-Z0-9_\-]+)\.([a-zA-Z0-9_\-]+)\.myworkdayjobs\.com/(.+)",
         url,
@@ -101,12 +107,36 @@ def extract_ats_board_from_url(url: str) -> dict | None:
                     "tenant": tenant,
                     "wd_instance": wd_instance,
                     "site": site,
+                    "shared_site_host": False,
                 },
             }
 
+    # 1b. Workday shared host (wd*.myworkdaysite.com/recruiting/<tenant>/<site>)
+    wd_shared = re.search(
+        r"https?://([a-zA-Z0-9_\-]+)\.myworkdaysite\.com/recruiting/([a-zA-Z0-9_\-]+)/([^/?#]+)",
+        url,
+    )
+    if wd_shared:
+        wd_instance = wd_shared.group(1)
+        tenant = wd_shared.group(2)
+        site = wd_shared.group(3)
+        company = tenant.capitalize()
+        return {
+            "platform": "workday_cxs",
+            "slug": f"{tenant}:{wd_instance}:{site}",
+            "company": company,
+            "metadata": {
+                "company": company,
+                "tenant": tenant,
+                "wd_instance": wd_instance,
+                "site": site,
+                "shared_site_host": True,
+            },
+        }
+
     # 2. Greenhouse
     gh_match = re.search(
-        r"https?://(?:boards|job-boards)\.greenhouse\.io/([^/?#]+)",
+        r"https?://(?:boards|job-boards)(?:\.eu)?\.greenhouse\.io/([^/?#]+)",
         url,
     )
     if gh_match:
@@ -119,7 +149,7 @@ def extract_ats_board_from_url(url: str) -> dict | None:
             }
 
     # 3. Lever
-    lever_match = re.search(r"https?://jobs\.lever\.co/([^/?#]+)", url)
+    lever_match = re.search(r"https?://jobs(?:\.eu)?\.lever\.co/([^/?#]+)", url)
     if lever_match:
         slug = lever_match.group(1)
         return {
@@ -148,13 +178,97 @@ def extract_ats_board_from_url(url: str) -> dict | None:
             "company": slug,
         }
 
+    # 6. Recruitee
+    rec_match = re.search(r"https?://([a-zA-Z0-9_\-]+)\.recruitee\.com(?:/|$|\?)", url)
+    if rec_match:
+        slug = rec_match.group(1)
+        if slug.lower() not in ("www", "app", "api", "help"):
+            return {
+                "platform": "recruitee",
+                "slug": slug,
+                "company": slug.capitalize(),
+            }
+
+    # 7. Workable
+    wk_match = re.search(r"https?://apply\.workable\.com/([^/?#]+)", url)
+    if wk_match:
+        slug = wk_match.group(1)
+        if slug.lower() not in ("api", "j", "jobs"):
+            return {
+                "platform": "workable",
+                "slug": slug,
+                "company": slug.capitalize(),
+            }
+
+    # 8. Pinpoint HQ
+    pp_match = re.search(r"https?://([a-zA-Z0-9_\-]+)\.pinpointhq\.com(?:/|$|\?)", url)
+    if pp_match:
+        slug = pp_match.group(1)
+        if slug.lower() not in ("www", "app", "api"):
+            return {
+                "platform": "pinpoint",
+                "slug": slug,
+                "company": slug.capitalize(),
+            }
+
+    # 9. Breezy HR
+    bz_match = re.search(r"https?://([a-zA-Z0-9_\-]+)\.breezy\.hr(?:/|$|\?)", url)
+    if bz_match:
+        slug = bz_match.group(1)
+        if slug.lower() not in ("www", "app", "api"):
+            return {
+                "platform": "breezy",
+                "slug": slug,
+                "company": slug.capitalize(),
+            }
+
+    # 10. BambooHR
+    bh_match = re.search(r"https?://([a-zA-Z0-9_\-]+)\.bamboohr\.com/careers", url)
+    if bh_match:
+        slug = bh_match.group(1)
+        if slug.lower() not in ("www", "app", "api"):
+            return {
+                "platform": "bamboohr",
+                "slug": slug,
+                "company": slug.capitalize(),
+            }
+
+    # 11. Personio
+    ps_match = re.search(r"https?://([a-zA-Z0-9_\-]+)\.jobs\.personio\.(?:com|de)(?:/|$|\?)", url)
+    if ps_match:
+        slug = ps_match.group(1)
+        if slug.lower() not in ("www", "app"):
+            return {
+                "platform": "personio",
+                "slug": slug,
+                "company": slug.capitalize(),
+            }
+
+    # 12. Rippling ATS
+    rp_match = re.search(
+        r"https?://ats\.rippling\.com/(?:[a-z]{2}-[A-Z]{2}/)?([^/?#]+)/jobs",
+        url,
+    )
+    if rp_match:
+        slug = rp_match.group(1)
+        if slug.lower() not in ("api", "v1", "board"):
+            return {
+                "platform": "rippling",
+                "slug": slug,
+                "company": slug.capitalize(),
+            }
+
     return None
 
 
-def register_discovered_board(url: str, conn=None) -> bool:
+def register_discovered_board(url: str, conn=None, company_override: str | None = None) -> bool:
     info = extract_ats_board_from_url(url)
     if not info:
         return False
+    if company_override and company_override.strip():
+        info["company"] = company_override.strip()
+        if isinstance(info.get("metadata"), dict):
+            info["metadata"]["company"] = company_override.strip()
 
     platform = info["platform"]
     slug = info["slug"]

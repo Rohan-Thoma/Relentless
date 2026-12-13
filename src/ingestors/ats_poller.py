@@ -16,9 +16,20 @@ from src.ingestors.common import (
     clean_html,
     insert_job,
     job_exists,
+    mark_unseen_board_jobs_closed,
     matches_basic_filters,
     norm_loc,
     tokenize,
+    touch_existing_external_job,
+)
+from src.ingestors.extended_ats import (
+    poll_bamboohr,
+    poll_breezy,
+    poll_himalayas,
+    poll_personio,
+    poll_pinpoint,
+    poll_rippling,
+    poll_workable,
 )
 from src.ingestors.freshness import is_timestamp_fresh
 from src.ingestors.gmail_ingestor import poll_gmail_alerts
@@ -215,8 +226,12 @@ async def poll_greenhouse(client: httpx.AsyncClient, conn, board: str) -> int:
         return 0
 
     added = 0
+    seen_ext_ids: list[str] = []
     max_hrs = _max_ats_age_hours()
     for job in resp.json().get("jobs", []):
+        ext_id = str(job.get("id")) if job.get("id") is not None else None
+        if ext_id:
+            seen_ext_ids.append(ext_id)
         if not is_timestamp_fresh(job.get("updated_at"), max_hrs):
             continue
         title = job.get("title", "")
@@ -227,7 +242,6 @@ async def poll_greenhouse(client: httpx.AsyncClient, conn, board: str) -> int:
         if matches_basic_filters(title, loc, jd_text=jd):
             wm = _extract_wm(title, loc, jd)
             email_hint = extract_public_hiring_email(jd)
-            ext_id = str(job.get("id")) if job.get("id") is not None else None
             if await _insert_job_async(
                 conn,
                 "greenhouse",
@@ -241,6 +255,9 @@ async def poll_greenhouse(client: httpx.AsyncClient, conn, board: str) -> int:
                 hiring_contact_email=email_hint,
             ):
                 added += 1
+
+    if seen_ext_ids:
+        await asyncio.to_thread(mark_unseen_board_jobs_closed, conn, "greenhouse", board.capitalize(), seen_ext_ids)
 
     await asyncio.to_thread(
         _record_board_health, "greenhouse", board, 200, added, resp.headers.get("etag")
@@ -266,8 +283,12 @@ async def poll_lever(client: httpx.AsyncClient, conn, site: str) -> int:
         return 0
 
     added = 0
+    seen_ext_ids: list[str] = []
     max_hrs = _max_ats_age_hours()
     for job in resp.json():
+        ext_id = str(job.get("id")) if job.get("id") is not None else None
+        if ext_id:
+            seen_ext_ids.append(ext_id)
         if not is_timestamp_fresh(job.get("createdAt"), max_hrs):
             continue
         title = job.get("text", "")
@@ -280,7 +301,6 @@ async def poll_lever(client: httpx.AsyncClient, conn, site: str) -> int:
         if matches_basic_filters(title, loc, jd_text=jd, is_remote=True if is_rem else None):
             wm = _extract_wm(title, loc, jd, is_remote=True if is_rem else None)
             email_hint = extract_public_hiring_email(jd)
-            ext_id = str(job.get("id")) if job.get("id") is not None else None
             if await _insert_job_async(
                 conn,
                 "lever",
@@ -294,6 +314,9 @@ async def poll_lever(client: httpx.AsyncClient, conn, site: str) -> int:
                 hiring_contact_email=email_hint,
             ):
                 added += 1
+
+    if seen_ext_ids:
+        await asyncio.to_thread(mark_unseen_board_jobs_closed, conn, "lever", site.capitalize(), seen_ext_ids)
 
     await asyncio.to_thread(
         _record_board_health, "lever", site, 200, added, resp.headers.get("etag")
@@ -319,8 +342,12 @@ async def poll_ashby(client: httpx.AsyncClient, conn, board: str) -> int:
         return 0
 
     added = 0
+    seen_ext_ids: list[str] = []
     max_hrs = _max_ats_age_hours()
     for job in resp.json().get("jobs", []):
+        ext_id = str(job.get("id")) if job.get("id") is not None else None
+        if ext_id:
+            seen_ext_ids.append(ext_id)
         if not is_timestamp_fresh(job.get("publishedAt"), max_hrs):
             continue
         title = job.get("title", "")
@@ -334,7 +361,6 @@ async def poll_ashby(client: httpx.AsyncClient, conn, board: str) -> int:
         if matches_basic_filters(title, loc, jd_text=jd, is_remote=True if is_rem else None):
             wm = _extract_wm(title, loc, jd, is_remote=True if is_rem else None)
             email_hint = extract_public_hiring_email(jd)
-            ext_id = str(job.get("id")) if job.get("id") is not None else None
             if await _insert_job_async(
                 conn,
                 "ashby",
@@ -348,6 +374,9 @@ async def poll_ashby(client: httpx.AsyncClient, conn, board: str) -> int:
                 hiring_contact_email=email_hint,
             ):
                 added += 1
+
+    if seen_ext_ids:
+        await asyncio.to_thread(mark_unseen_board_jobs_closed, conn, "ashby", board.capitalize(), seen_ext_ids)
 
     await asyncio.to_thread(
         _record_board_health, "ashby", board, 200, added, resp.headers.get("etag")
@@ -398,7 +427,14 @@ async def poll_workday(
     - Resolves Workday 'N Locations' multi-office strings via detail endpoint before rejecting!
     """
     company = cfg["company"]
-    base = f"https://{cfg['tenant']}.{cfg['wd_instance']}.myworkdayjobs.com/wday/cxs/{cfg['tenant']}/{cfg['site']}"
+    shared_site_host = bool(cfg.get("shared_site_host"))
+    if shared_site_host:
+        host = f"{cfg['wd_instance']}.myworkdaysite.com"
+        public_prefix = f"recruiting/{cfg['tenant']}/{cfg['site']}"
+    else:
+        host = f"{cfg['tenant']}.{cfg['wd_instance']}.myworkdayjobs.com"
+        public_prefix = cfg["site"]
+    base = f"https://{host}/wday/cxs/{cfg['tenant']}/{cfg['site']}"
     list_url = f"{base}/jobs"
     added = 0
     limit = 20
@@ -452,6 +488,14 @@ async def poll_workday(
                     if not matches_basic_filters(title, loc):
                         continue
 
+                # FetchNew incremental hydration: skip detail HTTP call if already ingested!
+                listing_req_id = (item.get("bulletFields") or [None])[0]
+                if await asyncio.to_thread(touch_existing_external_job, conn, "workday", ext_path) or (
+                    listing_req_id
+                    and await asyncio.to_thread(touch_existing_external_job, conn, "workday", str(listing_req_id))
+                ):
+                    continue
+
                 if (conn is not None and is_near_dup(conn, company, title)) or job_exists(
                     conn, make_dedup_hash(company, title, loc)
                 ):
@@ -479,7 +523,7 @@ async def poll_workday(
 
                     apply_url = (
                         info.get("externalUrl")
-                        or f"https://{cfg['tenant']}.{cfg['wd_instance']}.myworkdayjobs.com/{cfg['site']}{ext_path}"
+                        or f"https://{host}/{public_prefix}{ext_path}"
                     )
                     wm = _extract_wm(title, resolved_loc, jd)
                     email_hint = extract_public_hiring_email(jd)
@@ -514,14 +558,17 @@ async def poll_smartrecruiters(client: httpx.AsyncClient, conn, company: str) ->
         await asyncio.to_thread(_record_board_health, "smartrecruiters", company, resp.status_code, 0)
         return 0
     added = 0
+    seen_ext_ids: list[str] = []
     max_hrs = _max_ats_age_hours()
     data = resp.json()
     postings = data.get("content", []) if isinstance(data, dict) else []
     for job in postings:
+        job_id = str(job.get("id") or "").strip()
+        if job_id:
+            seen_ext_ids.append(job_id)
         if not is_timestamp_fresh(job.get("releasedDate"), max_hrs):
             continue
         title = job.get("name", "")
-        job_id = job.get("id", "")
         loc_data = job.get("location") if isinstance(job.get("location"), dict) else {}
         city = loc_data.get("city", "")
         region = loc_data.get("region", "")
@@ -533,6 +580,10 @@ async def poll_smartrecruiters(client: httpx.AsyncClient, conn, company: str) ->
         loc = ", ".join(filter(None, [city, region, country, is_remote_str]))
 
         if not matches_basic_filters(title, loc, is_remote=True if is_rem else None):
+            continue
+
+        # FetchNew incremental hydration: skip detail HTTP call if already ingested!
+        if job_id and await asyncio.to_thread(touch_existing_external_job, conn, "smartrecruiters", str(job_id)):
             continue
 
         dedup_hash = make_dedup_hash(company, title, loc)
@@ -585,6 +636,11 @@ async def poll_smartrecruiters(client: httpx.AsyncClient, conn, company: str) ->
         ):
             added += 1
 
+    if seen_ext_ids:
+        await asyncio.to_thread(
+            mark_unseen_board_jobs_closed, conn, "smartrecruiters", company.capitalize(), seen_ext_ids
+        )
+
     await asyncio.to_thread(_record_board_health, "smartrecruiters", company, 200, added)
     return added
 
@@ -599,10 +655,14 @@ async def poll_recruitee(client: httpx.AsyncClient, conn, company: str) -> int:
         await asyncio.to_thread(_record_board_health, "recruitee", company, resp.status_code, 0)
         return 0
     added = 0
+    seen_ext_ids: list[str] = []
     max_hrs = _max_ats_age_hours()
     data = resp.json()
     offers = data.get("offers", []) if isinstance(data, dict) else []
     for job in offers:
+        ext_id = str(job.get("id")) if job.get("id") is not None else None
+        if ext_id:
+            seen_ext_ids.append(ext_id)
         if not is_timestamp_fresh(job.get("created_at"), max_hrs):
             continue
         title = job.get("title", "")
@@ -619,7 +679,6 @@ async def poll_recruitee(client: httpx.AsyncClient, conn, company: str) -> int:
             apply_url = job.get("careers_url", "") or job.get("url", "")
             wm = _extract_wm(title, loc, jd, is_remote=True if is_rem else None)
             email_hint = extract_public_hiring_email(jd)
-            ext_id = str(job.get("id")) if job.get("id") is not None else None
             if await _insert_job_async(
                 conn,
                 "recruitee",
@@ -633,6 +692,9 @@ async def poll_recruitee(client: httpx.AsyncClient, conn, company: str) -> int:
                 hiring_contact_email=email_hint,
             ):
                 added += 1
+
+    if seen_ext_ids:
+        await asyncio.to_thread(mark_unseen_board_jobs_closed, conn, "recruitee", company.capitalize(), seen_ext_ids)
 
     await asyncio.to_thread(_record_board_health, "recruitee", company, 200, added)
     return added
@@ -722,6 +784,12 @@ def load_discovered_boards(conn=None) -> dict[str, list]:
         "workday_cxs": [],
         "smartrecruiters": [],
         "recruitee": [],
+        "workable": [],
+        "pinpoint": [],
+        "breezy": [],
+        "bamboohr": [],
+        "personio": [],
+        "rippling": [],
     }
 
     def _query(c):
@@ -814,10 +882,28 @@ async def poll_all_ats(platforms: list[str] | None = None) -> int:
         "workday_cxs": [w.model_dump() for w in ats.workday_cxs],
         "smartrecruiters": list(ats.smartrecruiters),
         "recruitee": list(ats.recruitee),
+        "workable": list(ats.workable),
+        "pinpoint": list(ats.pinpoint),
+        "breezy": list(ats.breezy),
+        "bamboohr": list(ats.bamboohr),
+        "personio": list(ats.personio),
+        "rippling": list(ats.rippling),
     }
 
     discovered = load_discovered_boards()
-    for plat in ("greenhouse", "lever", "ashby", "smartrecruiters", "recruitee"):
+    for plat in (
+        "greenhouse",
+        "lever",
+        "ashby",
+        "smartrecruiters",
+        "recruitee",
+        "workable",
+        "pinpoint",
+        "breezy",
+        "bamboohr",
+        "personio",
+        "rippling",
+    ):
         existing_set = {s.lower() for s in targets[plat]}
         for slug in discovered.get(plat, []):
             if slug.lower() not in existing_set:
@@ -877,6 +963,24 @@ async def poll_all_ats(platforms: list[str] | None = None) -> int:
         if not active_plats or "recruitee" in active_plats:
             for r in targets.get("recruitee", []):
                 tasks.append(_run_poll(poll_recruitee, "Recruitee", r))
+        if not active_plats or "workable" in active_plats:
+            for wk in targets.get("workable", []):
+                tasks.append(_run_poll(poll_workable, "Workable", wk))
+        if not active_plats or "pinpoint" in active_plats:
+            for pp in targets.get("pinpoint", []):
+                tasks.append(_run_poll(poll_pinpoint, "Pinpoint", pp))
+        if not active_plats or "breezy" in active_plats:
+            for bz in targets.get("breezy", []):
+                tasks.append(_run_poll(poll_breezy, "Breezy", bz))
+        if not active_plats or "bamboohr" in active_plats:
+            for bh in targets.get("bamboohr", []):
+                tasks.append(_run_poll(poll_bamboohr, "BambooHR", bh))
+        if not active_plats or "personio" in active_plats:
+            for ps in targets.get("personio", []):
+                tasks.append(_run_poll(poll_personio, "Personio", ps))
+        if not active_plats or "rippling" in active_plats:
+            for rp in targets.get("rippling", []):
+                tasks.append(_run_poll(poll_rippling, "Rippling", rp))
 
         if (active_plats and "remotive" in active_plats) or (
             not active_plats and ingest_cfg.enable_remote_feeds
@@ -886,6 +990,10 @@ async def poll_all_ats(platforms: list[str] | None = None) -> int:
             not active_plats and ingest_cfg.enable_remote_feeds
         ):
             tasks.append(_run_poll(poll_arbeitnow, "Arbeitnow"))
+        if (active_plats and "himalayas" in active_plats) or (
+            not active_plats and ingest_cfg.enable_remote_feeds
+        ):
+            tasks.append(_run_poll(poll_himalayas, "Himalayas"))
 
         results = await asyncio.gather(*tasks, return_exceptions=True)
         total_new = sum(r for r in results if isinstance(r, int))

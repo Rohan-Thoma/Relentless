@@ -12,9 +12,12 @@ from urllib.parse import urlparse
 from playwright.async_api import async_playwright
 from psycopg.types.json import Jsonb
 
-from src.apply.autofill import fill
 from src.apply.detector import _analyze_page_dom, classify, detect_aggregator_shell
-from src.apply.llm_form_agent import dismiss_popups_and_open_form, plan_vision_navigation_step
+from src.apply.llm_form_agent import (
+    dismiss_popups_and_open_form,
+    plan_vision_navigation_step,
+    smart_fill_form_with_report,
+)
 from src.config import load_config
 from src.db import consume_apply_confirmation, get_connection
 from src.settings_store import get_master_profile
@@ -234,7 +237,7 @@ async def _run_prepare_browser_steps(
         screenshots.append(sp0)
 
         profile = get_master_profile()
-        fields_filled = await fill(page, job, profile)
+        fields_filled, parked_fields = await smart_fill_form_with_report(page, job, profile)
 
         sp_filled = str(evidence_dir / "step_filled.png")
         await page.screenshot(path=sp_filled)
@@ -242,12 +245,26 @@ async def _run_prepare_browser_steps(
 
         await browser.close()
 
+    if parked_fields:
+        parked_summary = ", ".join(f"{p['label']} ({p['category']})" for p in parked_fields[:5])
+        return {
+            "status": "ESCALATED",
+            "router_path": "HUMAN_GATE",
+            "error": f"Sensitive/residency required field(s) parked for human input: {parked_summary}",
+            "feasible": False,
+            "fields_filled": fields_filled,
+            "parked_fields": parked_fields,
+            "screenshots": screenshots,
+            "human_gate": True,
+        }
+
     return {
         "status": status,
         "router_path": router_path,
         "error": error,
         "feasible": True,
         "fields_filled": fields_filled,
+        "parked_fields": [],
         "screenshots": screenshots,
         "human_gate": False,
     }
@@ -452,7 +469,26 @@ async def submit_application(job: dict[str, Any], confirmation_token: str) -> di
                 page = await browser.new_page()
                 await page.goto(job["apply_url"], timeout=30000, wait_until="domcontentloaded")
                 profile = get_master_profile()
-                fields_filled = await fill(page, job, profile)
+                fields_filled, parked_fields = await smart_fill_form_with_report(page, job, profile)
+                if parked_fields:
+                    sp_parked = str(evidence_dir / "step_parked_human_gate.png")
+                    await page.screenshot(path=sp_parked)
+                    screenshots.append(sp_parked)
+                    parked_summary = ", ".join(f"{p['label']} ({p['category']})" for p in parked_fields[:5])
+                    status = "ESCALATED"
+                    router_path = "HUMAN_GATE"
+                    verification = "parked_sensitive_field"
+                    error = f"Submission halted — required sensitive/residency field(s) need human input: {parked_summary}"
+                    await browser.close()
+                    return {
+                        "status": status,
+                        "router_path": router_path,
+                        "error": error,
+                        "verification": verification,
+                        "parked_fields": parked_fields,
+                        "screenshots": screenshots,
+                        "human_gate": True,
+                    }
 
                 submit_selectors = [
                     "form button[type=submit]",

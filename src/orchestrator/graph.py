@@ -170,7 +170,8 @@ async def _triage_persist_node(state: TriageState) -> TriageState:
                             jev_fit_prob_cal = %s,
                             jev_persona = %s,
                             triage_passed = %s,
-                            workflow_stage = %s
+                            workflow_stage = %s,
+                            ghost_signal = COALESCE(%s, ghost_signal)
                         WHERE id = %s;
                         """,
                         (
@@ -186,6 +187,7 @@ async def _triage_persist_node(state: TriageState) -> TriageState:
                             res["jev_persona"],
                             passed,
                             stage,
+                            res.get("ghost_signal"),
                             job["id"],
                         ),
                     )

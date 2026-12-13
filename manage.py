@@ -201,6 +201,7 @@ Usage:
   python manage.py run --ats-only           # ATS Only: Scans only company ATS endpoints
   python manage.py run --once               # Run single pipeline iteration and exit
   python manage.py ingest                   # Direct one-off ingestion run with same flags
+  python manage.py harvest [--file f.csv]   # Discover & live-validate direct ATS boards across 12 platforms
 """
     )
 
@@ -316,6 +317,39 @@ if __name__ == "__main__":
         run_args = _parse_run_flags(sys.argv[2:])
         run_args.pop("once", None)
         asyncio.run(run_ingestion(**run_args))
+    elif cmd == "harvest":
+        configure_logging(capture_stdio=True)
+        init_db()
+        from src.ingestors.board_harvester import harvest_ats_boards
+
+        csv_path = None
+        limit = None
+        dry_run = "--dry-run" in sys.argv[2:]
+        args = sys.argv[2:]
+        for idx, arg in enumerate(args):
+            if arg == "--file" and idx + 1 < len(args):
+                csv_path = args[idx + 1]
+            elif arg.startswith("--file="):
+                csv_path = arg.split("=", 1)[1]
+            elif arg == "--limit" and idx + 1 < len(args) and args[idx + 1].isdigit():
+                limit = int(args[idx + 1])
+            elif arg.startswith("--limit=") and arg.split("=", 1)[1].isdigit():
+                limit = int(arg.split("=", 1)[1])
+
+        res = asyncio.run(
+            harvest_ats_boards(
+                seed_urls=[] if csv_path else None,
+                csv_path=csv_path,
+                max_candidates=limit,
+                dry_run=dry_run,
+            )
+        )
+        print(
+            f"🌱 Board Harvest Complete (dry_run={res['dry_run']}): "
+            f"discovered={res['discovered_raw']}, novel={res['new_candidates']}, "
+            f"probed={res['probed']}, live={res['verified_live']}, added={res['added']} "
+            f"by_platform={res['by_platform']}"
+        )
     elif cmd == "bot":
         configure_logging(capture_stdio=True)
         print("🤖 Starting Telegram bot listener ONLY (independent of ingestion pipeline)...")

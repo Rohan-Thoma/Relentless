@@ -148,21 +148,43 @@ class PipelineEngine:
 
         def _fetch_interrupted():
             with get_connection() as conn, conn.cursor() as cur:
-                # 1. Unscored jobs (ensure apply_url, source_ats, and all fields are selected)
-                cur.execute(
-                    "SELECT * FROM jobs WHERE triage_passed IS NULL ORDER BY id ASC;"
-                )
+                # 1. Unscored open jobs (ensure apply_url, source_ats, and all fields are selected)
+                try:
+                    cur.execute(
+                        "SELECT * FROM jobs WHERE triage_passed IS NULL AND closed_at IS NULL ORDER BY id ASC;"
+                    )
+                except Exception:
+                    if hasattr(conn, "rollback"):
+                        conn.rollback()
+                    cur.execute(
+                        "SELECT * FROM jobs WHERE triage_passed IS NULL ORDER BY id ASC;"
+                    )
                 unscored = [dict(r) for r in cur.fetchall()]
 
-                # 2. Triaged but unnotified jobs (ensure apply_url, source_ats, and all fields are selected)
-                cur.execute(
-                    """
-                    SELECT *
-                    FROM jobs
-                    WHERE triage_passed = TRUE AND human_action IS NULL AND notified_at IS NULL
-                    ORDER BY id ASC;
-                    """
-                )
+                # 2. Triaged but unnotified open jobs
+                try:
+                    cur.execute(
+                        """
+                        SELECT *
+                        FROM jobs
+                        WHERE triage_passed = TRUE
+                          AND human_action IS NULL
+                          AND notified_at IS NULL
+                          AND closed_at IS NULL
+                        ORDER BY id ASC;
+                        """
+                    )
+                except Exception:
+                    if hasattr(conn, "rollback"):
+                        conn.rollback()
+                    cur.execute(
+                        """
+                        SELECT *
+                        FROM jobs
+                        WHERE triage_passed = TRUE AND human_action IS NULL AND notified_at IS NULL
+                        ORDER BY id ASC;
+                        """
+                    )
                 unnotified = [dict(r) for r in cur.fetchall()]
 
                 # 3. Interrupted PROCESSING

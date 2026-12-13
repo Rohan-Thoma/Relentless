@@ -65,6 +65,100 @@ METRIC_TOKEN_RE = re.compile(
     r"\b\d+(?:\.\d+)?\s*(?:%|x|fps|ms|hrs?|hours?|mins?|minutes?|lpa|k|m|\+)\b",
     re.IGNORECASE,
 )
+_GROUPED_INT_RE = re.compile(r"\b\d{1,3}(?:,\d{3})+\b")
+_ALL_NUMBER_RE = re.compile(r"\d+(?:\.\d+)?")
+# Standalone numeric claims (excludes version/identifier suffixes like YOLOv8, EC2, S3, FP16, GPT-4, 2D/3D)
+_CLAIM_NUMBER_RE = re.compile(
+    r"(?<![a-zA-Z\-/])(\d+(?:\.\d+)?)(?=(?:%|\+|\s*(?:x|k|m|b|ms|fps|hrs?|hours?|mins?|lpa)\b|\s|$|[,.;:)]))",
+    re.IGNORECASE,
+)
+_BULLET_STOPWORDS = frozenset(
+    {"a", "an", "the", "to", "of", "in", "for", "and", "or", "with", "on", "by", "at", "from", "into", "using"}
+)
+
+
+def _normalize_grouped_ints(text: str) -> str:
+    return _GROUPED_INT_RE.sub(lambda m: m.group(0).replace(",", ""), text or "")
+
+
+def _profile_grounded_numbers(profile: dict[str, Any], custom_instruction: str = "") -> set[str]:
+    """Collects all numbers present anywhere in the verified master_profile or explicit user instruction."""
+    parts: list[str] = [
+        str(profile.get("experience_summary") or ""),
+        " ".join(str(s) for s in (profile.get("core_skills") or [])),
+        str(custom_instruction or ""),
+    ]
+    for exp in profile.get("experience") or []:
+        parts.append(str(exp.get("company") or ""))
+        parts.append(str(exp.get("role") or ""))
+        parts.append(str(exp.get("dates") or ""))
+        parts.extend(str(b) for b in (exp.get("bullets") or []))
+    for edu in profile.get("education") or []:
+        if isinstance(edu, dict):
+            parts.extend(str(v) for v in edu.values() if v)
+    for proj in profile.get("projects") or []:
+        if isinstance(proj, dict):
+            parts.extend(str(v) for v in proj.values() if v)
+        else:
+            parts.append(str(proj))
+    app_defaults = profile.get("application_defaults") or {}
+    if isinstance(app_defaults, dict):
+        parts.extend(str(v) for v in app_defaults.values() if v is not None)
+
+    corpus = _normalize_grouped_ints(" ".join(parts))
+    return set(_ALL_NUMBER_RE.findall(corpus))
+
+
+def extract_ungrounded_numbers(
+    profile: dict[str, Any],
+    tailored_texts: list[str],
+    custom_instruction: str = "",
+) -> list[str]:
+    """Returns standalone numeric claims in tailored text not grounded in profile or custom_instruction."""
+    grounded = _profile_grounded_numbers(profile, custom_instruction=custom_instruction)
+    seen: set[str] = set()
+    ungrounded: list[str] = []
+    for txt in tailored_texts:
+        norm = _normalize_grouped_ints(str(txt or ""))
+        for m in _CLAIM_NUMBER_RE.finditer(norm):
+            num = m.group(1)
+            # Normalize trailing '.0' (e.g. 5.0 vs 5)
+            canonical = num.rstrip("0").rstrip(".") if "." in num else num
+            if num not in grounded and canonical not in grounded:
+                if num not in seen:
+                    seen.add(num)
+                    ungrounded.append(num)
+    return ungrounded
+
+
+def _whole_word_mentions(text: str, phrase: str) -> bool:
+    clean = (phrase or "").strip()
+    if len(clean) < 3 or not text:
+        return False
+    return bool(re.search(r"(?<![a-zA-Z0-9])" + re.escape(clean) + r"(?![a-zA-Z0-9])", text, re.IGNORECASE))
+
+
+def find_duplicate_bullets(bullets: list[str], threshold: float = 0.80) -> list[tuple[int, int]]:
+    """Detects near-duplicate bullets within the same role (Dice content-word overlap >= threshold)."""
+    token_sets: list[set[str]] = []
+    for b in bullets:
+        toks = {w for w in re.findall(r"[a-z0-9+#]+", str(b or "").lower()) if w not in _BULLET_STOPWORDS}
+        token_sets.append(toks)
+
+    dups: list[tuple[int, int]] = []
+    for i in range(len(token_sets)):
+        if len(token_sets[i]) < 4:
+            continue
+        for j in range(i + 1, len(token_sets)):
+            if len(token_sets[j]) < 4:
+                continue
+            denom = len(token_sets[i]) + len(token_sets[j])
+            if not denom:
+                continue
+            sim = (2.0 * len(token_sets[i] & token_sets[j])) / denom
+            if sim >= threshold:
+                dups.append((i, j))
+    return dups
 
 
 class SkillCategory(BaseModel):
@@ -376,11 +470,69 @@ def check_preservation(
             "Executive summary starts with generic cliché ('Results-driven...'). Rewrite with specific engineering impact tied directly to the target company's domain."
         )
 
+    # 6. Deterministic number grounding:
+    #    Every standalone number/metric in tailored summary or bullets must come from profile or user instruction!
+    ungrounded_nums = extract_ungrounded_numbers(
+        profile,
+        [str(tailored.get("tailored_summary") or ""), *all_tailored_bullets],
+        custom_instruction=custom_instruction,
+    )
+    if ungrounded_nums:
+        violations.append(
+            f"Fabricated ungrounded number(s) not present in master_profile or user instruction: "
+            f"{', '.join(ungrounded_nums[:8])}. Remove invented metrics/counts and use only verified numbers!"
+        )
+
+    # 7. Cross-employer attribution guard + intra-role duplicate bullet detector
+    cross_employer_leaks: list[str] = []
+    duplicate_bullet_roles: list[str] = []
+    for idx, exp in enumerate(experiences):
+        here_company = str(exp.get("company") or "").strip()
+        new_bullets = (
+            by_role[idx]
+            if (idx < len(by_role) and isinstance(by_role[idx], list) and by_role[idx])
+            else (tailored.get(f"tailored_bullets_role_{idx + 1}") or [])
+        )
+        if not new_bullets:
+            continue
+
+        # 7a. Cross-employer leak: bullet under Role i cannot name employer from Role j != i
+        if here_company:
+            joined_role_text = "\n".join(str(b) for b in new_bullets)
+            for jdx, other_exp in enumerate(experiences):
+                if jdx == idx:
+                    continue
+                other_company = str(other_exp.get("company") or "").strip()
+                if len(other_company) < 3:
+                    continue
+                if _whole_word_mentions(here_company, other_company) or _whole_word_mentions(other_company, here_company):
+                    continue
+                if _whole_word_mentions(joined_role_text, other_company):
+                    leak = f"{here_company} -> {other_company}"
+                    cross_employer_leaks.append(leak)
+                    violations.append(
+                        f"Cross-employer attribution leak: a bullet under '{here_company}' mentions another employer "
+                        f"'{other_company}'. Keep every achievement strictly under the role where it happened."
+                    )
+
+        # 7b. Near-duplicate bullets within the same role (Jaccard >= 0.80)
+        dup_pairs = find_duplicate_bullets([str(b) for b in new_bullets], threshold=0.80)
+        if dup_pairs:
+            label = here_company or f"Role {idx + 1}"
+            duplicate_bullet_roles.append(label)
+            violations.append(
+                f"Role {idx + 1} ({label}) contains near-duplicate bullets (overlap >= 80%). "
+                "Merge or diversify them so every bullet adds distinct verified evidence."
+            )
+
     return {
         "passed": len(violations) == 0,
         "violations": violations,
         "skill_tiers": tier_info,
         "missing_core_skills": missing_core_skills,
+        "ungrounded_numbers": ungrounded_nums,
+        "cross_employer_leaks": cross_employer_leaks,
+        "duplicate_bullet_roles": duplicate_bullet_roles,
     }
 
 
